@@ -1,0 +1,560 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { toast } from "sonner";
+import { Download, Upload, Plus, Trash2, Save, Copy, FileSpreadsheet, Settings2, Printer, Share2, ChevronDown, Table as TableIcon } from "lucide-react";
+
+/**
+ * Miss Spec Book – Single‑File React App
+ *
+ * A lightweight, Google‑Sheets‑style web app with ready‑made, editable templates
+ * for interior design schedules. Everything runs client‑side (no backend).
+ *
+ * Features
+ * - Template gallery (Lighting, Finish, Furniture Spec, Door/Window, Hardware, Procurement, Punch List, Budget)
+ * - Spreadsheet‑like editing (click to type, tab/enter navigation)
+ * - Add/Delete rows & inline column header edits
+ * - Autosave to localStorage
+ * - Export/Import CSV and JSON
+ * - Duplicate/Rename sheets
+ * - Print clean schedules
+ * - Optional share via URL (base64 JSON in hash)
+ *
+ * Tip: Use Cmd/Ctrl+P for printing a sheet. Export CSV to collaborate with Google Sheets/Excel.
+ */
+
+// ---------------------- Utilities ----------------------
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const deepClone = (obj) => JSON.parse(JSON.stringify(obj));
+
+const toCSV = (columns, rows) => {
+  const esc = (v) => {
+    if (v == null) return "";
+    const s = String(v);
+    if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  };
+  const header = columns.map(esc).join(",");
+  const body = rows.map((r) => columns.map((c) => esc(r[c] ?? "")).join(",")).join("\n");
+  return header + "\n" + body;
+};
+
+const fromCSV = (csvText) => {
+  // Simple CSV parser sufficient for typical schedules
+  const lines = csvText.replace(/\r/g, "").split("\n").filter(Boolean);
+  if (!lines.length) return { columns: [], rows: [] };
+  const parseLine = (line) => {
+    const out = [];
+    let cur = ""; let inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQ) {
+        if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+        else if (ch === '"') inQ = false; else cur += ch;
+      } else {
+        if (ch === ',') { out.push(cur); cur = ""; }
+        else if (ch === '"') inQ = true; else cur += ch;
+      }
+    }
+    out.push(cur);
+    return out;
+  };
+  const header = parseLine(lines[0]);
+  const columns = header.map((h) => h || "Column");
+  const rows = lines.slice(1).map((ln) => {
+    const cells = parseLine(ln);
+    const row = {};
+    columns.forEach((c, i) => (row[c] = cells[i] ?? ""));
+    return row;
+  });
+  return { columns, rows };
+};
+
+const downloadFile = (name, mime, data) => {
+  const blob = new Blob([data], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+const encodeShare = (sheet) => {
+  const json = JSON.stringify(sheet);
+  const b64 = btoa(unescape(encodeURIComponent(json)));
+  return `#share=${b64}`;
+};
+
+const decodeShare = () => {
+  const m = location.hash.match(/#share=([^&]+)/);
+  if (!m) return null;
+  try {
+    return JSON.parse(decodeURIComponent(escape(atob(m[1]))));
+  } catch { return null; }
+};
+
+// ---------------------- Templates ----------------------
+const TEMPLATES = {
+  Lighting: {
+    name: "Lighting Schedule",
+    columns: ["Fixture ID","Type","Location","Mounting","Finish","Lamp","Voltage","Dimming","Notes"],
+    rows: [
+      {"Fixture ID":"LT-01","Type":"Sconce","Location":"Hallway","Mounting":"Wall","Finish":"Brass","Lamp":"LED","Voltage":"120V","Dimming":"Yes","Notes":"ADA compliant"},
+      {"Fixture ID":"LT-02","Type":"Pendant","Location":"Kitchen Island","Mounting":"Ceiling","Finish":"Matte Black","Lamp":"LED","Voltage":"120V","Dimming":"Yes","Notes":"3x pendants"}
+    ]
+  },
+  Finish: {
+    name: "Finish Schedule",
+    columns: ["Room","Floor","Base","Walls","Ceiling","Trim","Door","Notes"],
+    rows: [
+      {"Room":"Living Room","Floor":"White Oak","Base":"4\" MDF","Walls":"BM OC-65","Ceiling":"Flat White","Trim":"Semi-Gloss","Door":"SW 7005","Notes":"Eggshell walls"}
+    ]
+  },
+  Furniture: {
+    name: "Furniture Spec",
+    columns: ["Item","Image URL","Vendor","Model","Finish","Qty","Unit Cost","Lead Time","Status","Notes"],
+    rows: [
+      {"Item":"Sofa","Image URL":"","Vendor":"ABC","Model":"Luna","Finish":"Bouclé","Qty":"1","Unit Cost":"2400","Lead Time":"6-8 wks","Status":"Proposed","Notes":"COM available"}
+    ]
+  },
+  DoorsWindows: {
+    name: "Door / Window Schedule",
+    columns: ["Tag","Type","Size","Handing","Fire Rating","Frame","Hardware Set","Glass","Notes"],
+    rows: [{"Tag":"D-101","Type":"Solid Core","Size":"3'0\" x 7'0\"","Handing":"RH","Fire Rating":"20min","Frame":"Painted","Hardware Set":"HW-01","Glass":"—","Notes":"Acoustic seal"}]
+  },
+  Hardware: {
+    name: "Hardware Schedule",
+    columns: ["Set","Function","Lever/Knob","Finish","Hinge","Closer","Stop","Notes"],
+    rows: [{"Set":"HW-01","Function":"Privacy","Lever/Knob":"Lever A","Finish":"Satin Brass","Hinge":"Ball Bearing","Closer":"—","Stop":"Wall","Notes":"—"}]
+  },
+  Procurement: {
+    name: "Procurement Tracker",
+    columns: ["PO #","Vendor","Item","Qty","Unit Cost","Total","Order Date","ETA","Tracking #","Status","Notes"],
+    rows: [
+      {"PO #":"PO-1001","Vendor":"ABC Lighting","Item":"LT-02","Qty":"3","Unit Cost":"180","Total":"540","Order Date":"2025-10-06","ETA":"2025-11-14","Tracking #":"","Status":"Ordered","Notes":"Net 30"}
+    ]
+  },
+  Punch: {
+    name: "Punch List",
+    columns: ["Room/Area","Item","Issue","Assigned To","Priority","Due Date","Status","Notes"],
+    rows: [
+      {"Room/Area":"Bedroom","Item":"Paint","Issue":"Touch up north wall","Assigned To":"GC","Priority":"Medium","Due Date":"2025-11-20","Status":"Open","Notes":"SW 7005"}
+    ]
+  },
+  Budget: {
+    name: "Budget & Allowances",
+    columns: ["Category","Description","Qty","Unit Cost","Subtotal","Allowance","Variance","Status","Notes"],
+    rows: [
+      {"Category":"Lighting","Description":"Kitchen pendants","Qty":"3","Unit Cost":"180","Subtotal":"540","Allowance":"600","Variance":"+60","Status":"Under","Notes":"—"}
+    ]
+  }
+};
+
+// ---------------------- Data Model ----------------------
+const loadSheets = () => {
+  const raw = localStorage.getItem("ids_sheets_v1");
+  if (!raw) return [];
+  try { return JSON.parse(raw); } catch { return []; }
+};
+
+const saveSheets = (sheets) => localStorage.setItem("ids_sheets_v1", JSON.stringify(sheets));
+
+// ---------------------- Components ----------------------
+function EditableCell({ value, onChange, onKeyDown }) {
+  const ref = useRef(null);
+  return (
+    <div
+      ref={ref}
+      contentEditable
+      suppressContentEditableWarning
+      className="min-w-[8rem] px-3 py-2 outline-none focus:ring-2 focus:ring-primary/30 rounded-md"
+      onInput={(e) => onChange(e.currentTarget.textContent ?? "")}
+      onKeyDown={onKeyDown}
+    >
+      {value}
+    </div>
+  );
+}
+
+function DataTable({ sheet, onUpdate }) {
+  const [columns, setColumns] = useState(sheet.columns);
+  const [rows, setRows] = useState(sheet.rows);
+
+  useEffect(() => { setColumns(sheet.columns); setRows(sheet.rows); }, [sheet.id]);
+  useEffect(() => { onUpdate({ ...sheet, columns, rows }); }, [columns, rows]);
+
+  const addRow = () => setRows((r) => [...r, Object.fromEntries(columns.map((c) => [c, ""]))]);
+  const deleteRow = (idx) => setRows((r) => r.filter((_, i) => i !== idx));
+
+  const renameColumn = (idx, name) => {
+    const old = columns[idx];
+    const nextCols = [...columns];
+    nextCols[idx] = name || `Column ${idx + 1}`;
+    const nextRows = rows.map((row) => {
+      const v = row[old];
+      const { [old]: _omit, ...rest } = row;
+      return { ...rest, [nextCols[idx]]: v };
+    });
+    setColumns(nextCols);
+    setRows(nextRows);
+  };
+
+  const addColumn = () => {
+    const name = `Column ${columns.length + 1}`;
+    setColumns((c) => [...c, name]);
+    setRows((r) => r.map((row) => ({ ...row, [name]: "" })));
+  };
+
+  const deleteColumn = (idx) => {
+    const col = columns[idx];
+    const nextCols = columns.filter((_, i) => i !== idx);
+    const nextRows = rows.map(({ [col]: _omit, ...rest }) => rest);
+    setColumns(nextCols);
+    setRows(nextRows);
+  };
+
+  const onCellKey = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addRow();
+      // focus last row first cell after render
+      setTimeout(() => {
+        const grid = document.getElementById("grid-body");
+        grid?.lastElementChild?.querySelector("[contenteditable]")?.focus();
+      }, 0);
+    }
+  };
+
+  const totalRow = useMemo(() => {
+    // Provide a simple subtotal helper for numeric columns
+    const totals = {};
+    columns.forEach((c) => {
+      const nums = rows.map((r) => parseFloat(String(r[c]).replace(/[^0-9.\-]/g, ""))).filter((n) => !isNaN(n));
+      if (nums.length) totals[c] = nums.reduce((a, b) => a + b, 0).toFixed(2);
+      else totals[c] = "";
+    });
+    return totals;
+  }, [columns, rows]);
+
+  return (
+    <div className="w-full">
+      <div className="flex items-center gap-2 mb-2">
+        <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" size="sm" onClick={addRow}><Plus className="h-4 w-4 mr-1"/>Row</Button>
+        <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" size="sm" onClick={addColumn}><Plus className="h-4 w-4 mr-1"/>Column</Button>
+      </div>
+
+      <div className="rounded-md border bg-card shadow-sm overflow-hidden">
+        <div className="grid" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(8rem, 1fr))` }}>
+          {columns.map((c, i) => (
+            <div key={i} className="bg-[#E8D9D0] p-2 border-b font-medium flex items-center justify-between">
+              <Input
+                value={c}
+                onChange={(e) => renameColumn(i, e.target.value)}
+                className="h-8 text-sm font-medium bg-[#F5F1EB]"
+              />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm"><ChevronDown className="h-4 w-4"/></Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onClick={() => deleteColumn(i)} className="text-red-600">
+                    <Trash2 className="h-4 w-4 mr-2"/> Delete column
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          ))}
+        </div>
+        <ScrollArea className="max-h-[60vh]">
+          <div id="grid-body" className="grid" style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(8rem, 1fr))` }}>
+            {rows.map((row, ri) => (
+              <React.Fragment key={ri}>
+                {columns.map((c, ci) => (
+                  <div key={ci} className="border-t p-0">
+                    <EditableCell
+                      value={row[c] ?? ""}
+                      onChange={(v) => setRows((r) => r.map((rr, idx) => idx === ri ? { ...rr, [c]: v } : rr))}
+                      onKeyDown={onCellKey}
+                    />
+                  </div>
+                ))}
+                {/* row actions spanning last cell */}
+                <div className="col-span-full flex justify-end border-t px-2 py-1">
+                  <Button variant="ghost" size="sm" onClick={() => deleteRow(ri)} className="text-red-600"><Trash2 className="h-4 w-4 mr-1"/>Delete row</Button>
+                </div>
+              </React.Fragment>
+            ))}
+            {/* Totals row */}
+            <div className="col-span-full bg-[#E8D9D0]/40 border-t p-2 text-sm">Totals (numeric columns auto‑summed)</div>
+            {columns.map((c, ci) => (
+              <div key={`tot-${ci}`} className="border-t p-2 text-sm font-medium">{totalRow[c]}</div>
+            ))}
+          </div>
+        </ScrollArea>
+      </div>
+    </div>
+  );
+}
+
+export default function App() {
+  const [sheets, setSheets] = useState(() => {
+    const initial = loadSheets();
+    if (initial.length) return initial;
+    // preload a couple of templates
+    return [
+      { id: uid(), name: TEMPLATES.Finish.name, ...deepClone(TEMPLATES.Finish) },
+      { id: uid(), name: TEMPLATES.Lighting.name, ...deepClone(TEMPLATES.Lighting) },
+    ];
+  });
+  const [activeId, setActiveId] = useState(sheets[0]?.id);
+  const activeSheet = sheets.find((s) => s.id === activeId) ?? sheets[0];
+
+  useEffect(() => { saveSheets(sheets); }, [sheets]);
+  useEffect(() => {
+    // import from share hash if present
+    const shared = decodeShare();
+    if (shared) {
+      const imported = { id: uid(), name: shared.name + " (Imported)", columns: shared.columns, rows: shared.rows };
+      setSheets((prev) => [imported, ...prev]);
+      setActiveId(imported.id);
+      toast.success("Imported shared sheet");
+      history.replaceState(null, "", location.pathname);
+    }
+  }, []);
+
+  const updateSheet = (next) => setSheets((all) => all.map((s) => (s.id === next.id ? next : s)));
+
+  const addFromTemplate = (key) => {
+    const t = TEMPLATES[key];
+    const sh = { id: uid(), name: t.name, columns: deepClone(t.columns), rows: deepClone(t.rows) };
+    setSheets((prev) => [...prev, sh]);
+    setActiveId(sh.id);
+  };
+
+  const newBlank = () => {
+    const sh = { id: uid(), name: "Untitled Sheet", columns: ["Column 1", "Column 2", "Column 3"], rows: [] };
+    setSheets((prev) => [...prev, sh]);
+    setActiveId(sh.id);
+  };
+
+  const duplicate = (id) => {
+    const s = sheets.find((x) => x.id === id);
+    if (!s) return;
+    const copyS = deepClone(s);
+    copyS.id = uid();
+    copyS.name = s.name + " (Copy)";
+    setSheets((prev) => [...prev, copyS]);
+    setActiveId(copyS.id);
+  };
+
+  const removeSheet = (id) => {
+    const next = sheets.filter((s) => s.id !== id);
+    setSheets(next);
+    if (activeId === id && next.length) setActiveId(next[0].id);
+  };
+
+  const renameActive = (name) => updateSheet({ ...activeSheet, name });
+
+  const exportCSV = () => {
+    const csv = toCSV(activeSheet.columns, activeSheet.rows);
+    downloadFile(`${activeSheet.name}.csv`, "text/csv;charset=utf-8", csv);
+  };
+
+  const exportJSON = () => {
+    const data = JSON.stringify({ name: activeSheet.name, columns: activeSheet.columns, rows: activeSheet.rows }, null, 2);
+    downloadFile(`${activeSheet.name}.json`, "application/json", data);
+  };
+
+  const importCSV = (file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const { columns, rows } = fromCSV(String(reader.result));
+      updateSheet({ ...activeSheet, columns, rows });
+      toast.success("CSV imported");
+    };
+    reader.readAsText(file);
+  };
+
+  const importJSON = (file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const obj = JSON.parse(String(reader.result));
+        if (!obj.columns || !obj.rows) throw new Error("Invalid JSON");
+        updateSheet({ ...activeSheet, name: obj.name ?? activeSheet.name, columns: obj.columns, rows: obj.rows });
+        toast.success("JSON imported");
+      } catch (e) { toast.error("Invalid JSON file"); }
+    };
+    reader.readAsText(file);
+  };
+
+  const fileInputRef = useRef(null);
+  const fileJSONRef = useRef(null);
+
+  const shareLink = () => {
+    const hash = encodeShare({ name: activeSheet.name, columns: activeSheet.columns, rows: activeSheet.rows });
+    const link = location.origin + location.pathname + hash;
+    navigator.clipboard.writeText(link).then(() => toast.success("Share link copied!"));
+  };
+
+  const printSheet = () => window.print();
+
+  return (
+    <div className="min-h-screen font-serif bg-[#F5F1EB] text-[#3A3A3C]">
+      <div className="max-w-7xl mx-auto p-4 md:p-8">
+        <header className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-md bg-[#B8A376]/10 flex items-center justify-center shadow">
+              <TableIcon className="h-5 w-5"/>
+            </div>
+            <div>
+              <h1 className="text-2xl md:text-3xl font-semibold tracking-[0.04em]"><span className="logo-script">Miss</span> <span className="logo-spec">Spec</span></h1>
+              <p className="text-sm text-[#7C7C81]">A clean, editable schedule toolkit for interior designers.</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={() => duplicate(activeSheet.id)}><Copy className="h-4 w-4 mr-2"/>Duplicate</Button>
+            <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={exportCSV}><Download className="h-4 w-4 mr-2"/>Export CSV</Button>
+            <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={exportJSON}><Download className="h-4 w-4 mr-2"/>Export JSON</Button>
+            <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={shareLink}><Share2 className="h-4 w-4 mr-2"/>Share</Button>
+            <Button onClick={printSheet}><Printer className="h-4 w-4 mr-2"/>Print</Button>
+          </div>
+        </header>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
+          {/* Sidebar */}
+          <aside className="md:col-span-3">
+            <Card className="sticky top-4">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">Sheets</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex gap-2">
+                  <Button className="w-full" onClick={newBlank}><Plus className="h-4 w-4 mr-2"/>New blank</Button>
+                </div>
+                <div className="space-y-2">
+                  {sheets.map((s) => (
+                    <div key={s.id} className={`p-2 rounded-md border hover:bg-accent/30 transition ${activeId === s.id ? 'bg-accent/40 border-[#B8A376]' : ''}`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <button className="text-left flex-1" onClick={() => setActiveId(s.id)}>
+                          <div className="text-sm font-medium truncate">{s.name}</div>
+                        </button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="icon"><Settings2 className="h-4 w-4"/></Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <Dialog>
+                              <DialogTrigger asChild>
+                                <DropdownMenuItem>Rename</DropdownMenuItem>
+                              </DialogTrigger>
+                              <DialogContent>
+                                <DialogHeader>
+                                  <DialogTitle>Rename sheet</DialogTitle>
+                                </DialogHeader>
+                                <RenameForm value={s.name} onSubmit={(val) => { updateSheet({ ...s, name: val }); toast.success("Renamed"); }} />
+                              </DialogContent>
+                            </Dialog>
+                            <DropdownMenuItem onClick={() => duplicate(s.id)}><Copy className="h-4 w-4 mr-2"/>Duplicate</DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => removeSheet(s.id)} className="text-red-600"><Trash2 className="h-4 w-4 mr-2"/>Delete</DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-2">
+                  <div className="text-xs uppercase text-[#7C7C81] mb-2">Templates</div>
+                  <div className="grid grid-cols-1 gap-2">
+                    {Object.entries(TEMPLATES).map(([key, t]) => (
+                      <Button key={key} className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" className="justify-start" onClick={() => addFromTemplate(key)}>
+                        <FileSpreadsheet className="h-4 w-4 mr-2"/>{t.name}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pt-4 space-y-2">
+                  <input ref={fileInputRef} type="file" accept=".csv" hidden onChange={(e) => e.target.files?.[0] && importCSV(e.target.files[0])} />
+                  <input ref={fileJSONRef} type="file" accept=".json" hidden onChange={(e) => e.target.files?.[0] && importJSON(e.target.files[0])} />
+                  <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={() => fileInputRef.current?.click()}><Upload className="h-4 w-4 mr-2"/>Import CSV</Button>
+                  <Button className="bg-white text-[#3A3A3C] border border-[#B8A376] hover:bg-[#E8D9D0]" onClick={() => fileJSONRef.current?.click()}><Upload className="h-4 w-4 mr-2"/>Import JSON</Button>
+                </div>
+              </CardContent>
+            </Card>
+          </aside>
+
+          {/* Main editor */}
+          <main className="md:col-span-9 space-y-4">
+            <Card>
+              <CardHeader className="pb-3">
+                <div className="flex items-center gap-2">
+                  <Input value={activeSheet?.name ?? ''} onChange={(e) => renameActive(e.target.value)} className="text-lg font-semibold" />
+                  <span className="text-xs text-[#7C7C81]">Autosaved</span>
+                </div>
+              </CardHeader>
+              <CardContent>
+                {activeSheet && (
+                  <DataTable sheet={activeSheet} onUpdate={updateSheet} />
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-base">How to use</CardTitle>
+              </CardHeader>
+              <CardContent className="text-sm text-[#7C7C81] space-y-2">
+                <ul className="list-disc pl-5 space-y-1">
+                  <li>Pick a template from the left to spin up a ready‑made schedule.</li>
+                  <li>Click column headers to rename; use <kbd>Enter</kbd> to add a row quickly.</li>
+                  <li>Use <strong>Export CSV</strong> for Google Sheets/Excel, or <strong>Export JSON</strong> for lossless backups.</li>
+                  <li><strong>Share</strong> copies a link that embeds the current sheet in the URL hash.</li>
+                  <li>Print a clean schedule with the <strong>Print</strong> button (or Cmd/Ctrl+P).</li>
+                </ul>
+              </CardContent>
+            </Card>
+          </main>
+        </div>
+      </div>
+
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Parisienne&display=swap');
+
+.logo-script{ font-family:'Parisienne', cursive; font-weight:400; letter-spacing:0.02em; }
+
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;500;600&display=swap');
+
+.logo-spec { font-family:'Playfair Display', serif; font-weight:500; letter-spacing:0.05em; }
+
+@media print {
+          header, aside, .no-print { display: none !important; }
+          main { grid-column: 1 / -1; }
+          .border, .bg-card, .shadow-sm { box-shadow: none !important; }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+function RenameForm({ value, onSubmit }) {
+  const [val, setVal] = useState(value);
+  return (
+    <form
+      onSubmit={(e) => { e.preventDefault(); onSubmit(val); const dialog = document.querySelector("[role='dialog'] button[aria-label='Close']"); dialog?.click(); }}
+      className="space-y-3"
+    >
+      <Input value={val} onChange={(e) => setVal(e.target.value)} />
+      <DialogFooter>
+        <Button type="submit"><Save className="h-4 w-4 mr-2"/>Save</Button>
+      </DialogFooter>
+    </form>
+  );
+}
